@@ -4,7 +4,7 @@ import numpy as np
 IX, IY, IW, IH, IVX, IVY, IVW, IVH = 0, 1, 2, 3, 4, 5, 6, 7
 
 class Track():
-    def __init__(self, id_, x, y, width, height, dt, type_: str = None):
+    def __init__(self, id_, x, y, width, height, dt, type_: str = None, bb_order: str = 'ltrb'):
         self.id = id_
         self.dt = dt
         self.life_count = 0
@@ -15,7 +15,7 @@ class Track():
         self.score_llr = 0     # score likelihood ration
 
         self.KF = LKF_CV(x, y, width, height, dt)
-
+        self.bb_order = bb_order
         self.update_bounding_box()
 
     def predict(self):
@@ -27,14 +27,16 @@ class Track():
         self.update_bounding_box()
 
     def update_bounding_box(self):
-        # top, left, bottom, right
         xs = self.KF.xs
-        self.bb = np.array([
-            int(xs[IX] - xs[IH] // 2),
-            int(xs[IY] - xs[IW] // 2),
-            int(xs[IX] + xs[IH] // 2),
-            int(xs[IY] + xs[IW] // 2)
-        ])
+        if self.bb_order == 'ltrb':
+            self.bb = np.array([
+                int(xs[IX] - xs[IW] // 2),
+                int(xs[IY] - xs[IH] // 2),
+                int(xs[IX] + xs[IW] // 2),
+                int(xs[IY] + xs[IH] // 2)
+            ])
+        else:
+            raise ValueError(f'Bounding box order {self.bb_order} not supported')
 
     def is_moving_left(self):
         return self.KF.xs[IVY] < 0
@@ -54,17 +56,19 @@ class Track():
         xs = self.KF.xs
         return {
             'id': self.id,
-            'top': self.bb[0].item(),
-            'left': self.bb[1].item(),
-            'bottom': self.bb[2].item(),
-            'right': self.bb[3].item(),
+            'left': self.bb[0].item(),
+            'top': self.bb[1].item(),
+            'right': self.bb[2].item(),
+            'bottom': self.bb[3].item(),
             'vel_x': xs[IVX].item(),
             'vel_y': xs[IVY].item(),
             'vel_w': xs[IVW].item(),
             'vel_h': xs[IVH].item(),
             'tentative': self.tentative,
             'type': self.type,
-            'score': self.score
+            'score': self.score,
+            'life_count': self.life_count,
+            'unmatch_count': self.unmatch_count
         }
 
 class BaseKF():

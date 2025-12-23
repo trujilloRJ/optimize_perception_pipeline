@@ -32,8 +32,9 @@ def associate_tracks_dets(track_list, cur_dets):
     # filling match tracks and detection lists
     for i, j in zip(track_indices, det_indices):
         if cost_matrix[i, j] > COST_THR:
+            det_index = cur_dets.index[j].item() if isinstance(cur_dets.index[j], np.integer) else cur_dets.index[j]
             matched_tracks_id.append(track_list[i.item()].id)
-            matched_dets_id.append(cur_dets.index[j].item())
+            matched_dets_id.append(det_index)
             assoc_scores.append(cost_matrix[i, j])
     
     return matched_tracks_id, matched_dets_id, assoc_scores
@@ -43,13 +44,13 @@ def compute_cost_matrix(track_list, dets: pd.DataFrame):
     allowed_class_mismatch = ['Pedestrian', 'Cyclist']
     n_tracks, n_dets = len(track_list), len(dets)
     cost_matrix = np.full((n_tracks, n_dets), COST_MIN, dtype=float)
-    n_dets, n_tracks = len(dets), len(track_list)
+
     for i, track in enumerate(track_list):
         for j, det_id in enumerate(dets.index):
             det = pd.Series(dets.loc[det_id, :])
             det_type = det['type']
             if det_type == track.type or (det_type in allowed_class_mismatch and track.type in allowed_class_mismatch):
-                det_bb = np.array([det['top'].item(), det['left'].item(), det['bottom'].item(), det['right'].item()])
+                det_bb = np.array([det['left'].item(), det['top'].item(), det['right'].item(), det['bottom'].item()])
                 cost_matrix[i, j] = compute_iou(track.bb, det_bb)
     return cost_matrix
 
