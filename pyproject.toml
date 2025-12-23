@@ -1,24 +1,38 @@
 [project]
 name = "object-detector"
 version = "0.1.0"
-description = "Add your description here"
+description = "Object detection with RTX 5050 support"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
     "opencv-python>=4.11.0.86",
     "ultralytics>=8.3.240",
     "tracking",
     "numpy>=2.4.0",
     "tqdm>=4.67.1",
+    # We use a wildcard to allow the nightly versioning string
+    "torch>=2.6.0.dev", 
+    "torchvision",
 ]
+
+[tool.uv]
+# This allows uv to pull the 'preview' nightly builds
+prerelease = "allow"
 
 [tool.uv.sources]
 tracking = { workspace = true }
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
 
 [tool.uv.workspace]
 members = [
     "libs/tracking",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/nightly/cu128"
+explicit = true
 
 [dependency-groups]
 dev = [
