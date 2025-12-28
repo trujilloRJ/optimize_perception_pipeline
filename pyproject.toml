@@ -10,9 +10,10 @@ dependencies = [
     "tracking",
     "numpy>=2.4.0",
     "tqdm>=4.67.1",
-    # We use a wildcard to allow the nightly versioning string
-    "torch>=2.6.0.dev", 
+    "torch>=2.6.0.dev",
     "torchvision",
+    "tensorrt",
+    "dotenv>=0.9.9",
 ]
 
 [tool.uv]
@@ -23,6 +24,7 @@ prerelease = "allow"
 tracking = { workspace = true }
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
+tensorrt = { path = "C:/sorftware/TensorRT-10.14.1.48.Windows.win10.cuda-12.9/TensorRT-10.14.1.48/python/tensorrt-10.14.1.48-cp312-none-win_amd64.whl" }
 
 [tool.uv.workspace]
 members = [
