@@ -54,6 +54,7 @@ def compute_cost_matrix(track_list, dets: pd.DataFrame):
                 cost_matrix[i, j] = compute_iou(track.bb, det_bb)
     return cost_matrix
 
+
 def compute_iou(box1: np.ndarray, box2: np.ndarray):
     a1, b1, c1, d1 = box1  # top, left, bottom, right
     a2, b2, c2, d2 = box2
