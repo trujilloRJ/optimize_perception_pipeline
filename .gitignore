@@ -12,3 +12,7 @@ wheels/
 scripts.md
 
 .env
+
+*.bat
+
+results/

@@ -1,8 +1,9 @@
 import time
 import cv2
+from dotenv import load_dotenv
 import numpy as np
 import pandas as pd
-from common import DETECTION_SUFFIX, KITTI_FPS, KITTI_HEIGHT, KITTI_WIDTH, RELEVANT_CLASSES, ROOT_DATA_DIR, TRACK_SUFFIX
+from common import DETECTION_SUFFIX, KITTI_FPS, KITTI_HEIGHT, KITTI_WIDTH, RELEVANT_CLASSES, TRACK_SUFFIX
 import os
 import tqdm
 from ultralytics import YOLO
@@ -10,6 +11,7 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 from torchvision.ops import nms
+from configuration import KITTI
 from custom_types import Detection
 from yolov8_engine import YOLOv8TensorRT
 
@@ -17,6 +19,37 @@ from tracking.tracks import Track
 from tracking.track_main import do_track_cyclic
 
 WARMUPS_RUNS = 50
+
+load_dotenv()
+
+
+def format_tracks_for_eval(tracks_df: pd.DataFrame) -> pd.DataFrame:
+    config = KITTI
+    
+    tracks_df.loc[:, 'truncated'] = -1
+    tracks_df.loc[:, 'occluded'] = -1
+    tracks_df.loc[:, 'alpha'] = 0.0
+    tracks_df.loc[:, 'height_m'] = 2
+    tracks_df.loc[:, 'width_m'] = 3
+    tracks_df.loc[:, 'length_m'] = 5
+    tracks_df.loc[:, 'x'] = -1
+    tracks_df.loc[:, 'y'] = -1
+    tracks_df.loc[:, 'z'] = -1
+    tracks_df.loc[:, 'rotation_y'] = -1
+
+    # map type to either car or pedestrian
+    def map_type(obj_type):
+        if obj_type in ['car', 'truck', 'bus']:
+            return 'Car'
+        elif obj_type == 'person':
+            return 'Pedestrian'
+        else:
+            return 'DontCare'
+    tracks_df.loc[:, 'type'] = tracks_df['type'].apply(map_type)
+
+    tracks_df = tracks_df[config['track_cols']]
+
+    return tracks_df
 
 
 def post_process(prediction, conf_thres=0.25, iou_thres=0.45):
@@ -95,17 +128,18 @@ if __name__ == "__main__":
     # 1. Power Limit (Run in Admin CMD once)
     # nvidia-smi -pl 80
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    profile_mode = False
+    save_results = False
+    profile_mode = True
     use_tensorrt_engine = True
     use_half_precision = True
+    visualize = False
     dataset_name = "kitti_object_tracking"
-    seq = "0004"
 
     # only make sense for pytorch model
     use_half_precision = False if use_tensorrt_engine else use_half_precision
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
 
     exp_suffix = ""
     if use_half_precision:
@@ -113,7 +147,7 @@ if __name__ == "__main__":
     if use_tensorrt_engine:
         exp_suffix += "_tensorrt"
     
-    data_path = os.path.join(ROOT_DATA_DIR, dataset_name)
+    data_path = os.path.join(os.getenv("ROOT_DATA_DIR"), dataset_name)
     img_dir = os.path.join(data_path, "data_tracking_image_2/training/image_02")
     sequences = os.listdir(img_dir)
     cycle_time = 1/KITTI_FPS # time between frames in seconds
@@ -131,117 +165,131 @@ if __name__ == "__main__":
 
     starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
-    seq_path = os.path.join(img_dir, seq)
-    imgs = [f for f in os.listdir(seq_path) if f.endswith('.png')]
-    img_files = sorted(imgs)
-    out_path = seq_path
+    # for debugging
+    sequences = ["0004"]
+    # ----------------------------------------------------
 
-    track_list: list[Track] = []
-    global_track_list = []
-    global_det_df = pd.DataFrame()
-    detection_inference_time_ms = []
-    tracking_time_ms = []
+    for seq in tqdm.tqdm(sequences):
+        seq_path = os.path.join(img_dir, seq)
+        imgs = [f for f in os.listdir(seq_path) if f.endswith('.png')]
+        img_files = sorted(imgs)
+        out_path = seq_path
 
-    for cycle, img_file in enumerate(tqdm.tqdm(img_files)):
-        # load image
-        img_path = os.path.join(seq_path, img_file)
-        img = cv2.imread(img_path)
-        if img is None:
-            print(f"Failed to load image: {img_path}")
-            continue
-        img = pre_process_image(img, device, use_half_precision)
+        track_list: list[Track] = []
+        global_track_list = []
+        global_det_df = pd.DataFrame()
+        detection_inference_time_ms = []
+        tracking_time_ms = []
+
+        for cycle, img_file in enumerate(tqdm.tqdm(img_files)):
+            # load image
+            img_path = os.path.join(seq_path, img_file)
+            img = cv2.imread(img_path)
+            if img is None:
+                print(f"Failed to load image: {img_path}")
+                continue
+            img = pre_process_image(img, device, use_half_precision)
+            
+            # object detection
+            if profile_mode:
+                starter.record()
+
+            results = run_inference(model, use_tensorrt_engine, img, use_half_precision)
+            
+            boxes, confidence, class_ids = post_process(results, conf_thres=0.25, iou_thres=0.45)
+
+            if profile_mode:
+                ender.record()
+                torch.cuda.synchronize()
+                curr_time = starter.elapsed_time(ender)
+                detection_inference_time_ms.append(curr_time)
+
+            # object tracking
+            if profile_mode:
+                t_start = time.perf_counter()
+            
+            boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
+
+            detections: list[Detection] = []
+            for box, conf, cls in zip(boxes, confidence, class_ids):
+                label = yolo_model_labels[cls]
+                if label in RELEVANT_CLASSES:
+                    x1, y1, x2, y2 = box  # ltrb
+                    detections.append(
+                        {
+                            "left": x1,
+                            "top": y1,
+                            "right": x2,
+                            "bottom": y2,
+                            "center_x": (x1 + x2) // 2,
+                            "center_y": (y1 + y2) // 2,
+                            "width": x2 - x1,
+                            "height": y2 - y1,
+                            "type": label, # type: ignore
+                            "confidence": conf
+                        }
+                    )
+            det_df = pd.DataFrame.from_records(detections)
+            track_list = do_track_cyclic(track_list, det_df, cycle, cycle_time)
+
+            if profile_mode:
+                t_end = time.perf_counter()
+                tracking_time_ms.append((t_end - t_start)*1000) # type: ignore
+
+            # saving to global lists
+            img_name = img_file.removesuffix(".png")
+            # print(f"Frame {cycle} - Detections: {len(det_df)}")
+            if not det_df.empty:
+                det_df.loc[:, "frame"] = cycle
+                global_det_df = pd.concat([global_det_df, det_df], ignore_index=True)
+            for trk in track_list:
+                trk_dict = trk.to_dict()
+                trk_dict.update({'frame': cycle})
+                global_track_list.append(trk_dict)
+
+            # visualize detections and image with opencv (optional)
+            if visualize:
+                img = cv2.imread(img_path)
+                for box, conf, cls in zip(boxes, confidence, class_ids):
+                    label = yolo_model_labels[cls]
+                    # if label in RELEVANT_CLASSES:
+                    #     x1, y1, x2, y2 = box
+                    #     display_label = f"{label} {conf:.2f}"
+
+                    #     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
+                    #     cv2.putText(img, display_label, (x1, y1 - 10), 
+                    #                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                # visualize track boxes
+                for trk in track_list:
+                    cv2.rectangle(img, (trk.bb[0], trk.bb[1]), (trk.bb[2], trk.bb[3]), (255, 0, 0), 2)
+                    cv2.putText(img, f"ID: {trk.id}", (trk.bb[0], trk.bb[1] - 10), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
+
+                cv2.imshow("Image", img)
+                cv2.waitKey(1)
+            # ----------------------------------------------------
+
+        # save track in specific format for evaluation
+        if save_results:
+            global_det_df.to_csv(os.path.join(out_path, f"{seq}{DETECTION_SUFFIX}{exp_suffix}"), index=False)
+
+            global_track_df = pd.DataFrame.from_records(global_track_list)
+            res_file = os.path.join("results", "trackers", f"tracks{exp_suffix}", "data", f"{seq}.txt")
+            os.makedirs(os.path.dirname(res_file), exist_ok=True)
+            global_track_df = format_tracks_for_eval(global_track_df)
+            global_track_df.to_csv(res_file, index=False, header=False, sep=' ')
         
-        # object detection
         if profile_mode:
-            starter.record()
-
-        results = run_inference(model, use_tensorrt_engine, img, use_half_precision)
-        
-        boxes, confidence, class_ids = post_process(results, conf_thres=0.25, iou_thres=0.45)
-
-        if profile_mode:
-            ender.record()
-            torch.cuda.synchronize()
-            curr_time = starter.elapsed_time(ender)
-            detection_inference_time_ms.append(curr_time)
-
-        # object tracking
-        if profile_mode:
-            t_start = time.perf_counter()
-        
-        boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
-
-        detections: list[Detection] = []
-        for box, conf, cls in zip(boxes, confidence, class_ids):
-            label = yolo_model_labels[cls]
-            if label in RELEVANT_CLASSES:
-                x1, y1, x2, y2 = box  # ltrb
-                detections.append(
-                    {
-                        "left": x1,
-                        "top": y1,
-                        "right": x2,
-                        "bottom": y2,
-                        "center_x": (x1 + x2) // 2,
-                        "center_y": (y1 + y2) // 2,
-                        "width": x2 - x1,
-                        "height": y2 - y1,
-                        "type": label, # type: ignore
-                        "confidence": conf
-                    }
-                )
-        det_df = pd.DataFrame.from_records(detections)
-        track_list = do_track_cyclic(track_list, det_df, cycle, cycle_time)
-
-        if profile_mode:
-            t_end = time.perf_counter()
-            tracking_time_ms.append((t_end - t_start)*1000) # type: ignore
-
-        # saving to global lists
-        img_name = img_file.removesuffix(".png")
-        det_df.loc[:, "frame"] = cycle
-        global_det_df = pd.concat([global_det_df, det_df], ignore_index=True)
-        for trk in track_list:
-            trk_dict = trk.to_dict()
-            trk_dict.update({'frame': cycle})
-            global_track_list.append(trk_dict)
-
-        # visualize detections and image with opencv (optional)
-        img = cv2.imread(img_path)
-        for box, conf, cls in zip(boxes, confidence, class_ids):
-            label = yolo_model_labels[cls]
-            # if label in RELEVANT_CLASSES:
-            #     x1, y1, x2, y2 = box
-            #     display_label = f"{label} {conf:.2f}"
-
-            #     cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 1)
-            #     cv2.putText(img, display_label, (x1, y1 - 10), 
-            #                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-        # visualize track boxes
-        for trk in track_list:
-            cv2.rectangle(img, (trk.bb[0], trk.bb[1]), (trk.bb[2], trk.bb[3]), (255, 0, 0), 2)
-            cv2.putText(img, f"ID: {trk.id}", (trk.bb[0], trk.bb[1] - 10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
-
-        cv2.imshow("Image", img)
-        cv2.waitKey(1)
-        # ----------------------------------------------------
-
-    global_track_df = pd.DataFrame.from_records(global_track_list)
-    global_track_df.to_csv(os.path.join(out_path, f"{seq}{TRACK_SUFFIX}{exp_suffix}"), index=False)
-    global_det_df.to_csv(os.path.join(out_path, f"{seq}{DETECTION_SUFFIX}{exp_suffix}"), index=False)
-    
-    if profile_mode:
-        # store inerence time results
-        inference_time_ms_path = os.path.join(out_path, f"{seq}_detection_inference_time_ms_{exp_suffix}.txt")
-        tracking_time_ms_path = os.path.join(out_path, f"{seq}_detection_tracking_time_ms_{exp_suffix}.txt")
-        with open(inference_time_ms_path, 'w') as f:
-            for t in detection_inference_time_ms:
-                f.write(f"{t}\n")
-        with open(tracking_time_ms_path, 'w') as f:
-            for t in tracking_time_ms:
-                f.write(f"{t}\n")
-        avg_inference_time = sum(detection_inference_time_ms) / len(detection_inference_time_ms)
-        avg_tracking_time = sum(tracking_time_ms) / len(tracking_time_ms)
-        print(f"Average inference time per image: {avg_inference_time:.2f} ms")
-        print(f"Average tracking time per image: {avg_tracking_time:.2f} ms")
+            # store inerence time results
+            inference_time_ms_path = os.path.join(out_path, f"{seq}_detection_inference_time_ms_{exp_suffix}.txt")
+            tracking_time_ms_path = os.path.join(out_path, f"{seq}_detection_tracking_time_ms_{exp_suffix}.txt")
+            with open(inference_time_ms_path, 'w') as f:
+                for t in detection_inference_time_ms:
+                    f.write(f"{t}\n")
+            with open(tracking_time_ms_path, 'w') as f:
+                for t in tracking_time_ms:
+                    f.write(f"{t}\n")
+            avg_inference_time = sum(detection_inference_time_ms) / len(detection_inference_time_ms)
+            avg_tracking_time = sum(tracking_time_ms) / len(tracking_time_ms)
+            print(f"Average inference time per image: {avg_inference_time:.2f} ms")
+            print(f"Average tracking time per image: {avg_tracking_time:.2f} ms")
