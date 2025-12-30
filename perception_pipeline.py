@@ -3,7 +3,7 @@ import cv2
 from dotenv import load_dotenv
 import numpy as np
 import pandas as pd
-from common import DETECTION_SUFFIX, KITTI_FPS, KITTI_HEIGHT, KITTI_WIDTH, RELEVANT_CLASSES, TRACK_SUFFIX
+from common import DETECTION_SUFFIX, KITTI_FPS, KITTI_HEIGHT, KITTI_WIDTH, RELEVANT_CLASSES
 import os
 import tqdm
 from ultralytics import YOLO
@@ -13,6 +13,7 @@ import torch.nn as nn
 from torchvision.ops import nms
 from configuration import KITTI
 from custom_types import Detection
+from profiler import PipelineProfiler
 from yolov8_engine import YOLOv8TensorRT
 
 from tracking.tracks import Track
@@ -39,10 +40,14 @@ def format_tracks_for_eval(tracks_df: pd.DataFrame) -> pd.DataFrame:
 
     # map type to either car or pedestrian
     def map_type(obj_type):
-        if obj_type in ['car', 'truck', 'bus']:
+        if obj_type == 'car':
             return 'Car'
         elif obj_type == 'person':
             return 'Pedestrian'
+        elif obj_type == 'truck':
+            return 'Van'
+        elif obj_type == 'bus':
+            return 'Van'
         else:
             return 'DontCare'
     tracks_df.loc[:, 'type'] = tracks_df['type'].apply(map_type)
@@ -87,6 +92,7 @@ def post_process(prediction, conf_thres=0.25, iou_thres=0.45):
     
     return boxes[indices], max_scores[indices], class_ids[indices]
 
+
 def run_inference(model: YOLO | YOLOv8TensorRT, is_tensorrt: bool, img_tensor: torch.Tensor, use_half_precision: bool):
     if is_tensorrt and isinstance(model, YOLOv8TensorRT):
         # TensorRT inference
@@ -98,6 +104,7 @@ def run_inference(model: YOLO | YOLOv8TensorRT, is_tensorrt: bool, img_tensor: t
             results = model(img_tensor)
     return results
 
+
 def warming_up_gpu(model: YOLO | YOLOv8TensorRT, is_tensorrt: bool, use_half_precision: bool):
     print("Warming up GPU...")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -108,6 +115,7 @@ def warming_up_gpu(model: YOLO | YOLOv8TensorRT, is_tensorrt: bool, use_half_pre
     for _ in tqdm.tqdm(range(WARMUPS_RUNS)):
         with torch.inference_mode():
             _ = run_inference(model, is_tensorrt, dummy_input, use_half_precision)
+
 
 def pre_process_image(img_bgr: np.ndarray, device: torch.device, use_half_precision: bool):
     img = torch.from_numpy(img_bgr).to(device)
@@ -123,6 +131,56 @@ def pre_process_image(img_bgr: np.ndarray, device: torch.device, use_half_precis
     return img
 
 
+def prepare_det_df(boxes, scores, class_ids, labels_map):
+    detections: list[Detection] = []
+    for box, conf, cls in zip(boxes, scores, class_ids):
+        label = labels_map[cls]
+        if label in RELEVANT_CLASSES:
+            x1, y1, x2, y2 = box  # ltrb
+            detections.append(
+                {
+                    "left": x1,
+                    "top": y1,
+                    "right": x2,
+                    "bottom": y2,
+                    "center_x": (x1 + x2) // 2,
+                    "center_y": (y1 + y2) // 2,
+                    "width": x2 - x1,
+                    "height": y2 - y1,
+                    "type": label, # type: ignore
+                    "confidence": conf
+                }
+            )
+    return pd.DataFrame.from_records(detections)
+
+
+def prepare_det_df_vectorized(boxes, scores, class_ids, labels_map):
+    columns = ['left', 'top', 'right', 'bottom', 'width', 'height', 'type', 'confidence']
+    if boxes.shape[0] == 0:
+        return pd.DataFrame(columns=columns)
+
+    # Vectorized mapping of IDs to names
+    # Note: labels_map is usually a dict {id: "name"}
+    names = np.array([labels_map[i] for i in class_ids])
+    
+    # Filter for relevant classes using a boolean mask
+    mask = np.isin(names, RELEVANT_CLASSES)
+    
+    if not np.any(mask):
+        return pd.DataFrame(columns=columns)
+
+    # Build the final DataFrame efficiently
+    df = pd.DataFrame(boxes[mask], columns=['left', 'top', 'right', 'bottom'])
+    df['type'] = names[mask]
+    df['confidence'] = scores[mask]
+    df['width'] = df['right'] - df['left']
+    df['height'] = df['bottom'] - df['top']
+    df['center_x'] = (df['left'] + df['right']) // 2
+    df['center_y'] = (df['top'] + df['bottom']) // 2
+    
+    return df
+
+
 if __name__ == "__main__":
 
     # 1. Power Limit (Run in Admin CMD once)
@@ -132,7 +190,7 @@ if __name__ == "__main__":
     profile_mode = True
     use_tensorrt_engine = True
     use_half_precision = True
-    visualize = False
+    visualize = True
     dataset_name = "kitti_object_tracking"
 
     # only make sense for pytorch model
@@ -163,7 +221,7 @@ if __name__ == "__main__":
     if profile_mode:
         warming_up_gpu(model, use_tensorrt_engine, use_half_precision)
 
-    starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    # starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
     # for debugging
     sequences = ["0004"]
@@ -181,6 +239,8 @@ if __name__ == "__main__":
         detection_inference_time_ms = []
         tracking_time_ms = []
 
+        profiler = PipelineProfiler(enabled=profile_mode)
+
         for cycle, img_file in enumerate(tqdm.tqdm(img_files)):
             # load image
             img_path = os.path.join(seq_path, img_file)
@@ -188,53 +248,20 @@ if __name__ == "__main__":
             if img is None:
                 print(f"Failed to load image: {img_path}")
                 continue
-            img = pre_process_image(img, device, use_half_precision)
+
+            with profiler.profile_scope("detection_preprocessing", use_cuda=True and device.type == 'cuda'):
+                img = pre_process_image(img, device, use_half_precision)
             
             # object detection
-            if profile_mode:
-                starter.record()
-
-            results = run_inference(model, use_tensorrt_engine, img, use_half_precision)
-            
-            boxes, confidence, class_ids = post_process(results, conf_thres=0.25, iou_thres=0.45)
-
-            if profile_mode:
-                ender.record()
-                torch.cuda.synchronize()
-                curr_time = starter.elapsed_time(ender)
-                detection_inference_time_ms.append(curr_time)
+            with profiler.profile_scope("detection_inference", use_cuda=True and device.type == 'cuda'):
+                results = run_inference(model, use_tensorrt_engine, img, use_half_precision)            
+                boxes, confidence, class_ids = post_process(results, conf_thres=0.25, iou_thres=0.45)
+                boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
 
             # object tracking
-            if profile_mode:
-                t_start = time.perf_counter()
-            
-            boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
-
-            detections: list[Detection] = []
-            for box, conf, cls in zip(boxes, confidence, class_ids):
-                label = yolo_model_labels[cls]
-                if label in RELEVANT_CLASSES:
-                    x1, y1, x2, y2 = box  # ltrb
-                    detections.append(
-                        {
-                            "left": x1,
-                            "top": y1,
-                            "right": x2,
-                            "bottom": y2,
-                            "center_x": (x1 + x2) // 2,
-                            "center_y": (y1 + y2) // 2,
-                            "width": x2 - x1,
-                            "height": y2 - y1,
-                            "type": label, # type: ignore
-                            "confidence": conf
-                        }
-                    )
-            det_df = pd.DataFrame.from_records(detections)
-            track_list = do_track_cyclic(track_list, det_df, cycle, cycle_time)
-
-            if profile_mode:
-                t_end = time.perf_counter()
-                tracking_time_ms.append((t_end - t_start)*1000) # type: ignore
+            with profiler.profile_scope("detection_tracking", use_cuda=False):
+                det_df = prepare_det_df(boxes, confidence, class_ids, yolo_model_labels)
+                track_list = do_track_cyclic(track_list, det_df, cycle, cycle_time)
 
             # saving to global lists
             img_name = img_file.removesuffix(".png")
@@ -283,13 +310,14 @@ if __name__ == "__main__":
             # store inerence time results
             inference_time_ms_path = os.path.join(out_path, f"{seq}_detection_inference_time_ms_{exp_suffix}.txt")
             tracking_time_ms_path = os.path.join(out_path, f"{seq}_detection_tracking_time_ms_{exp_suffix}.txt")
+            preprocessing_time_ms_path = os.path.join(out_path, f"{seq}_detection_preprocessing_time_ms_{exp_suffix}.txt")
             with open(inference_time_ms_path, 'w') as f:
-                for t in detection_inference_time_ms:
+                for t in profiler.timings.get("detection_inference", []):
                     f.write(f"{t}\n")
             with open(tracking_time_ms_path, 'w') as f:
-                for t in tracking_time_ms:
+                for t in profiler.timings.get("detection_tracking", []):
                     f.write(f"{t}\n")
-            avg_inference_time = sum(detection_inference_time_ms) / len(detection_inference_time_ms)
-            avg_tracking_time = sum(tracking_time_ms) / len(tracking_time_ms)
-            print(f"Average inference time per image: {avg_inference_time:.2f} ms")
-            print(f"Average tracking time per image: {avg_tracking_time:.2f} ms")
+            with open(preprocessing_time_ms_path, 'w') as f:
+                for t in profiler.timings.get("detection_preprocessing", []):
+                    f.write(f"{t}\n")
+            profiler.print_summary()
