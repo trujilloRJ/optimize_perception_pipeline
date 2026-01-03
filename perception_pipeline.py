@@ -6,7 +6,7 @@ import pandas as pd
 from common import DETECTION_SUFFIX, KITTI_FPS, KITTI_HEIGHT, KITTI_WIDTH, RELEVANT_CLASSES
 import os
 import tqdm
-from ultralytics import YOLO
+from ultralytics import YOLO # type: ignore
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
@@ -53,6 +53,7 @@ def format_tracks_for_eval(tracks_df: pd.DataFrame) -> pd.DataFrame:
     tracks_df.loc[:, 'type'] = tracks_df['type'].apply(map_type)
 
     tracks_df = tracks_df[config['track_cols']]
+    tracks_df['tentative'] = tracks_df['tentative'].astype(int)
 
     return tracks_df
 
@@ -186,11 +187,12 @@ if __name__ == "__main__":
     # 1. Power Limit (Run in Admin CMD once)
     # nvidia-smi -pl 80
 
-    save_results = False
+    save_results = True
     profile_mode = True
-    use_tensorrt_engine = True
-    use_half_precision = True
-    visualize = True
+    debug_mode = True
+    use_tensorrt_engine = False
+    use_half_precision = False
+    visualize = False
     dataset_name = "kitti_object_tracking"
 
     # only make sense for pytorch model
@@ -212,7 +214,7 @@ if __name__ == "__main__":
 
     yolo_model_labels = YOLO('yolov8m.pt', verbose=False).names
     if use_tensorrt_engine:
-        model = YOLOv8TensorRT("yolov8m.engine", device=device, apply_nms=False)
+        model = YOLOv8TensorRT("yolov8m.engine", device=device)
     else:
         model = YOLO('yolov8m.pt', verbose=False).model.to(device)
         if use_half_precision:
@@ -221,10 +223,10 @@ if __name__ == "__main__":
     if profile_mode:
         warming_up_gpu(model, use_tensorrt_engine, use_half_precision)
 
-    # starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-
     # for debugging
-    sequences = ["0004"]
+    if debug_mode:
+        # there is a lot of object in this sequence!
+        sequences = ["0020"]
     # ----------------------------------------------------
 
     for seq in tqdm.tqdm(sequences):
@@ -254,18 +256,19 @@ if __name__ == "__main__":
             
             # object detection
             with profiler.profile_scope("detection_inference", use_cuda=True and device.type == 'cuda'):
-                results = run_inference(model, use_tensorrt_engine, img, use_half_precision)            
+                results = run_inference(model, use_tensorrt_engine, img, use_half_precision)
+
+            with profiler.profile_scope("detection_postprocessing", use_cuda=True and device.type == 'cuda'):           
                 boxes, confidence, class_ids = post_process(results, conf_thres=0.25, iou_thres=0.45)
-                boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
 
             # object tracking
             with profiler.profile_scope("detection_tracking", use_cuda=False):
+                boxes, confidence, class_ids = boxes.cpu().numpy().astype(int), confidence.cpu().numpy(), class_ids.cpu().numpy().astype(int)
                 det_df = prepare_det_df(boxes, confidence, class_ids, yolo_model_labels)
                 track_list = do_track_cyclic(track_list, det_df, cycle, cycle_time)
 
             # saving to global lists
             img_name = img_file.removesuffix(".png")
-            # print(f"Frame {cycle} - Detections: {len(det_df)}")
             if not det_df.empty:
                 det_df.loc[:, "frame"] = cycle
                 global_det_df = pd.concat([global_det_df, det_df], ignore_index=True)
@@ -308,16 +311,21 @@ if __name__ == "__main__":
         
         if profile_mode:
             # store inerence time results
-            inference_time_ms_path = os.path.join(out_path, f"{seq}_detection_inference_time_ms_{exp_suffix}.txt")
-            tracking_time_ms_path = os.path.join(out_path, f"{seq}_detection_tracking_time_ms_{exp_suffix}.txt")
-            preprocessing_time_ms_path = os.path.join(out_path, f"{seq}_detection_preprocessing_time_ms_{exp_suffix}.txt")
-            with open(inference_time_ms_path, 'w') as f:
-                for t in profiler.timings.get("detection_inference", []):
-                    f.write(f"{t}\n")
-            with open(tracking_time_ms_path, 'w') as f:
-                for t in profiler.timings.get("detection_tracking", []):
-                    f.write(f"{t}\n")
-            with open(preprocessing_time_ms_path, 'w') as f:
-                for t in profiler.timings.get("detection_preprocessing", []):
-                    f.write(f"{t}\n")
+            pd.DataFrame.from_dict(profiler.timings).to_csv(os.path.join(out_path, f"{seq}_detection_profiling_summary_{exp_suffix}.csv"), index=False)
+            # preprocessing_time_ms_path = os.path.join(out_path, f"{seq}_detection_preprocessing_time_ms_{exp_suffix}.txt")
+            # inference_time_ms_path = os.path.join(out_path, f"{seq}_detection_inference_time_ms_{exp_suffix}.txt")
+            # postprocessing_time_ms_path = os.path.join(out_path, f"{seq}_detection_postprocessing_time_ms_{exp_suffix}.txt")
+            # tracking_time_ms_path = os.path.join(out_path, f"{seq}_detection_tracking_time_ms_{exp_suffix}.txt")
+            # with open(inference_time_ms_path, 'w') as f:
+            #     for t in profiler.timings.get("detection_inference", []):
+            #         f.write(f"{t}\n")
+            # with open(tracking_time_ms_path, 'w') as f:
+            #     for t in profiler.timings.get("detection_tracking", []):
+            #         f.write(f"{t}\n")
+            # with open(preprocessing_time_ms_path, 'w') as f:
+            #     for t in profiler.timings.get("detection_preprocessing", []):
+            #         f.write(f"{t}\n")
+            # with open(postprocessing_time_ms_path, 'w') as f:
+            #     for t in profiler.timings.get("detection_postprocessing", []):
+            #         f.write(f"{t}\n")
             profiler.print_summary()

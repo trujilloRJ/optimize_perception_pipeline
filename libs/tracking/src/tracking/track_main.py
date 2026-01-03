@@ -28,7 +28,10 @@ def do_track_cyclic(track_list: List[Track], cur_dets, cycle, cycle_time):
             trk.predict()
 
         # association, giving priority to primary tracks
-        matched_tracks_id, matched_dets_id, assoc_scores = associate_main(track_list, cur_dets)
+        if cur_dets.empty:
+            matched_tracks_id, matched_dets_id, assoc_scores = [], [], []
+        else:
+            matched_tracks_id, matched_dets_id, assoc_scores = associate_main(track_list, cur_dets)
 
         tracks_ids_to_delete = []
         for i, trk in enumerate(track_list):
@@ -95,7 +98,7 @@ def format_tracks_for_eval(tracks_df, dataset='KITTI'):
     tracks_df.loc[:, 'z'] = -1
     tracks_df.loc[:, 'rotation_y'] = -1
 
-    tracks_df = tracks_df[config['track_cols']]
+    tracks_df = tracks_df[config['track_cols']] # type: ignore
 
     return tracks_df
 

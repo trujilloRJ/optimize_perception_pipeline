@@ -1,3 +1,4 @@
+import time
 import cv2
 import os
 from dotenv import load_dotenv
@@ -8,8 +9,14 @@ from configuration import KITTI
 load_dotenv()
 
 if __name__ == "__main__":
-    tracker = "tracks_tensorrt"
+    tracker = "tracks"
     config = KITTI
+    show_tentative = False
+    save_imgs = True
+    play_options = {
+        "enable": True,
+        "delay_s": 0.01
+    }
 
     dataset_name = "kitti_object_tracking"
     data_path = os.path.join(os.getenv("ROOT_DATA_DIR"), dataset_name) # type: ignore
@@ -17,7 +24,7 @@ if __name__ == "__main__":
     sequences = os.listdir(img_dir)
     tracks_path = os.path.join("results/trackers", tracker, "data")
 
-    seq_index = 0
+    seq_index = 20
     img_index = 0
     load_new_sequence = True
     while True:
@@ -42,7 +49,9 @@ if __name__ == "__main__":
             x2, y2 = int(trk['right']), int(trk['bottom'])
             track_id = int(trk['id'])
 
-            if trk['score'] < 0.6:
+            if trk['tentative'] == True:
+                if not show_tentative:
+                    continue
                 color = (200, 200, 200)  # Gray for tentative tracks
             else:      
                 random.seed(track_id)
@@ -69,22 +78,32 @@ if __name__ == "__main__":
         for i, text in enumerate(info):
             cv2.putText(overlay_hud, text, (20, 35 + (i * 25)), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
-        img = cv2.addWeighted(overlay_hud, alpha, img, 1 - alpha, 0)
+        # img = cv2.addWeighted(overlay_hud, alpha, img, 1 - alpha, 0)
             
         cv2.imshow("Viewer", img)
 
-        key = cv2.waitKey(0)
-        if key == ord('q'):
-            break
-        elif key == ord('d'):
-            img_index = min(img_index + 1, len(img_files) - 1) # type: ignore
-        elif key == ord('a'):
-            img_index = max(img_index - 1, 0)
-        elif key == ord('w'):
-            seq_index = (seq_index + 1) % len(sequences)
-            img_index = 0
-            load_new_sequence = True
-        elif key == ord('s'):
-            seq_index = (seq_index - 1) % len(sequences)
-            img_index = 0
-            load_new_sequence = True
+        if play_options["enable"]:
+            cv2.waitKey(int(play_options["delay_s"] * 1000))
+            img_index += 1
+        else:
+            key = cv2.waitKey(0)
+            if key == ord('q'):
+                break
+            elif key == ord('d'):
+                img_index = min(img_index + 1, len(img_files) - 1) # type: ignore
+            elif key == ord('a'):
+                img_index = max(img_index - 1, 0)
+            elif key == ord('w'):
+                seq_index = (seq_index + 1) % len(sequences)
+                img_index = 0
+                load_new_sequence = True
+            elif key == ord('s'):
+                seq_index = (seq_index - 1) % len(sequences)
+                img_index = 0
+                load_new_sequence = True
+
+        # save image if required
+        if save_imgs:
+            save_dir = os.path.join("results/viewer", tracker, sequence)
+            os.makedirs(save_dir, exist_ok=True)
+            cv2.imwrite(os.path.join(save_dir, f"{img_index:06d}.png"), img)

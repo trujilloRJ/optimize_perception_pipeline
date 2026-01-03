@@ -17,7 +17,6 @@ if __name__ == "__main__":
         _ = torch.tensor([1.0]).cuda()
         print(f"✅ CUDA Initialized: {torch.cuda.get_device_name(0)}")
         
-    # Exporting with 'half=True' for FP16 optimization
     model_path = model.export(
         format='onnx', 
         device=0,

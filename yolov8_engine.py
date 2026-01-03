@@ -9,19 +9,15 @@ import torch
 import tensorrt as trt
 
 class YOLOv8TensorRT:
-    def __init__(self, engine_path, device="cuda", apply_nms=True):
+    def __init__(self, engine_path, device="cuda"):
         self.device = torch.device(device)
-        self.apply_nms = apply_nms
-
-        # to prevent using the default stream which is synchronous
         self.stream = torch.cuda.Stream(device=self.device)
-        
-        # 1. Load the Engine
+
+        # 1. Load the Engine and creating execution context
         logger = trt.Logger(trt.Logger.WARNING)
         with open(engine_path, "rb") as f:
             runtime = trt.Runtime(logger)
             self.engine = runtime.deserialize_cuda_engine(f.read())
-        
         self.context = self.engine.create_execution_context()
         
         # 2. Identify Input/Output Tensors
@@ -29,10 +25,8 @@ class YOLOv8TensorRT:
         self.output_name = self.engine.get_tensor_name(1)
         
         # 3. Get Shapes and Dtypes
-        self.input_shape = self.engine.get_tensor_shape(self.input_name) # e.g. [1, 3, 384, 1248]
+        self.input_shape = self.engine.get_tensor_shape(self.input_name)
         self.output_shape = self.engine.get_tensor_shape(self.output_name)
-
-        self.input_dtype = self.engine.get_tensor_dtype(self.input_name)
         self.output_dtype = self.engine.get_tensor_dtype(self.output_name)
 
         # 4. Allocate GPU buffers using the detected type
@@ -41,8 +35,7 @@ class YOLOv8TensorRT:
         self.output_buffer = torch.zeros(tuple(self.output_shape), device=self.device, dtype=torch_dtype)
 
     def inference(self, input_tensor: torch.Tensor):        
-        # Use a context manager to ensure all torch kernels in preprocess 
-        # and postprocess land on our dedicated stream
+        # Use a context manager to ensure all torch kernels are launched in the specified stream
         with torch.cuda.stream(self.stream):
             # Set Tensor Addresses
             self.context.set_tensor_address(self.input_name, input_tensor.data_ptr())

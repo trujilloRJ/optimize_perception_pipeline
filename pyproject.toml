@@ -39,4 +39,5 @@ explicit = true
 [dependency-groups]
 dev = [
     "ipykernel>=7.1.0",
+    "torchinfo>=1.8.0",
 ]
